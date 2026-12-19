@@ -1,0 +1,334 @@
+name: minibank-stream
+
+x-app: &app
+  image: minibank-stream-app:local
+  pull_policy: never
+  build:
+    context: .
+    args:
+      PYTHON_BASE_IMAGE: ${MINIBANK_PYTHON_IMAGE:-public.ecr.aws/docker/library/python:3.12-slim-bookworm}
+  init: true
+  environment:
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    WAREHOUSE_DSN: postgresql://minibank:minibank@warehouse-db:5432/warehouse
+    SOURCE_DSN: postgresql://minibank:minibank@source-db:5432/bank
+    ELASTICSEARCH_URL: http://elasticsearch:9200
+    METRICS_PORT: "8000"
+
+x-app-worker: &app-worker
+  <<: *app
+  restart: on-failure
+  stop_grace_period: 30s
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/-/ready', timeout=2).close()"
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 10s
+
+x-db: &db
+  image: postgres:17.10
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+    interval: 5s
+    timeout: 3s
+    retries: 15
+    start_period: 10s
+
+services:
+  kafka:
+    image: ${MINIBANK_KAFKA_IMAGE:-apache/kafka:4.3.2}
+    ports:
+      - "127.0.0.1:19092:19092"
+    environment:
+      CLUSTER_ID: NUlcAJj5QjKru8Gu_OaM_g
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_HEAP_OPTS: -Xms384m -Xmx384m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx128m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
+
+  kafka-init:
+    image: ${MINIBANK_KAFKA_IMAGE:-apache/kafka:4.3.2}
+    entrypoint: ["/bin/bash", "/init-topics.sh"]
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    volumes:
+      - ./infra/kafka/init-topics.sh:/init-topics.sh:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.0
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: minibank-stream
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_READONLY: "true"
+      JAVA_OPTS: -Xms128m -Xmx256m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  source-db:
+    <<: *db
+    ports:
+      - "127.0.0.1:5434:5432"
+    environment:
+      POSTGRES_USER: minibank
+      POSTGRES_PASSWORD: minibank
+      POSTGRES_DB: bank
+    command: ["postgres", "-c", "wal_level=logical"]
+    volumes:
+      - source-db-data:/var/lib/postgresql/data
+      - ./infra/postgres/source.sql:/docker-entrypoint-initdb.d/10-source.sql:ro
+
+  warehouse-db:
+    <<: *db
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_USER: minibank
+      POSTGRES_PASSWORD: minibank
+      POSTGRES_DB: warehouse
+    volumes:
+      - warehouse-db-data:/var/lib/postgresql/data
+
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    depends_on:
+      warehouse-db:
+        condition: service_healthy
+
+  elasticsearch:
+    image: ${MINIBANK_ELASTICSEARCH_IMAGE:-public.ecr.aws/docker/library/elasticsearch:8.19.26}
+    ports:
+      - "127.0.0.1:9200:9200"
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      node.store.allow_mmap: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s
+      interval: 10s
+      timeout: 7s
+      retries: 18
+      start_period: 20s
+
+  kibana:
+    image: ${MINIBANK_KIBANA_IMAGE:-public.ecr.aws/elastic/kibana:8.19.26}
+    profiles: [kibana]
+    ports:
+      - "127.0.0.1:5601:5601"
+    environment:
+      SERVER_NAME: minibank-kibana
+      SERVER_HOST: 0.0.0.0
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      TELEMETRY_ENABLED: "false"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "--output", "/dev/null", "http://127.0.0.1:5601/api/status"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 15s
+
+  debezium:
+    image: quay.io/debezium/connect:3.2
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: minibank-cdc-connect
+      ADVERTISED_HOST_NAME: debezium
+      CONFIG_STORAGE_TOPIC: minibank.cdc-connect.config
+      OFFSET_STORAGE_TOPIC: minibank.cdc-connect.offsets
+      STATUS_STORAGE_TOPIC: minibank.cdc-connect.status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_PARTITIONS: "1"
+      CONNECT_STATUS_STORAGE_PARTITIONS: "1"
+      OFFSET_FLUSH_INTERVAL_MS: "5000"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      source-db:
+        condition: service_healthy
+
+  debezium-init:
+    image: curlimages/curl:8.14.1
+    entrypoint: ["/bin/sh", "/infra/register-connector.sh"]
+    command: ["http://debezium:8083", "minibank-accounts", "/infra/cdc/connector.json"]
+    volumes:
+      - ./infra:/infra:ro
+    depends_on:
+      debezium:
+        condition: service_started
+
+  search-connect:
+    build:
+      context: ./infra/search
+      args:
+        KAFKA_BASE_IMAGE: ${MINIBANK_KAFKA_IMAGE:-apache/kafka:4.3.2}
+        PYTHON_BASE_IMAGE: ${MINIBANK_PYTHON_IMAGE:-public.ecr.aws/docker/library/python:3.12-slim-bookworm}
+    ports:
+      - "127.0.0.1:8084:8083"
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
+
+  search-init:
+    profiles: [connector-init]
+    image: curlimages/curl:8.14.1
+    entrypoint: ["/bin/sh", "/infra/register-connector.sh"]
+    command:
+      - http://search-connect:8083
+      - minibank-search
+      - /infra/search/connector.json
+      - http://elasticsearch:9200
+      - /infra/search/index-template.json
+    volumes:
+      - ./infra:/infra:ro
+    depends_on:
+      search-connect:
+        condition: service_started
+
+  enricher:
+    <<: *app-worker
+    command: ["enricher"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  warehouse:
+    <<: *app-worker
+    command: ["warehouse"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+
+  fraud:
+    <<: *app-worker
+    command: ["fraud"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+
+  cdc:
+    <<: *app-worker
+    command: ["cdc"]
+    depends_on:
+      debezium-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+
+  drift:
+    <<: *app-worker
+    command: ["drift", "--every-hours", "24"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  tools:
+    <<: *app
+    command: ["--help"]
+    profiles: [cli]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      source-db:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.9.0
+    command: ["--kafka.server=kafka:9092", "--kafka.version=3.9.0"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/minibank.json
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_started
+
+volumes:
+  kafka-data:
+  source-db-data:
+  warehouse-db-data:
+  elasticsearch-data:
+  prometheus-data:

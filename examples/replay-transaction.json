@@ -1,0 +1,13 @@
+{
+  "trx_id": "replayed-synthetic-transaction",
+  "account_id": "acct-001",
+  "merchant_id": "cafe",
+  "merchant_name": "کافه یاس",
+  "amount": "35.00",
+  "currency": "USD",
+  "occurred_at": "2026-12-01T12:00:00Z",
+  "status": "APPROVED",
+  "revision": 1,
+  "card_pan": "9000000000000009",
+  "mcc": "5812"
+}

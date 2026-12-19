@@ -1,0 +1,88 @@
+{
+  "title": "MiniBank Stream",
+  "uid": "minibank-stream",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": ["kafka", "minibank"],
+  "timezone": "browser",
+  "editable": false,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Kafka consumer lag",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "minibank-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (consumergroup, topic) (clamp_min(kafka_consumergroup_lag{consumergroup=~\"minibank-(enricher|warehouse|fraud|cdc)|connect-minibank-search\"}, 0))",
+          "legendFormat": "{{consumergroup}} · {{topic}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Event processing rate",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "minibank-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "unit": "eps"}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, outcome) (rate(minibank_processed_total[2m]))",
+          "legendFormat": "{{service}} · {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Processing latency p99",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "minibank-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "unit": "s"}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, service) (rate(minibank_processing_seconds_bucket[2m])))",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Mean batch size",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "minibank-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(minibank_batch_size_sum[2m])) / sum by (service) (rate(minibank_batch_size_count[2m]))",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Model feature drift (PSI)",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "minibank-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "minibank_drift_psi",
+          "legendFormat": "{{feature}}"
+        }
+      ]
+    }
+  ]
+}

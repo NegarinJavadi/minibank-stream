@@ -1,0 +1,32 @@
+groups:
+  - name: minibank
+    rules:
+      - alert: MiniBankConsumerLagGrowing
+        expr: |
+          (sum by (consumergroup, topic) (clamp_min(kafka_consumergroup_lag{consumergroup=~"minibank-(enricher|warehouse|fraud|cdc)|connect-minibank-search"}, 0)) > 100)
+          and
+          (sum by (consumergroup, topic) (delta(kafka_consumergroup_lag{consumergroup=~"minibank-(enricher|warehouse|fraud|cdc)|connect-minibank-search"}[5m])) > 50)
+        for: 1m
+        annotations:
+          summary: Kafka lag is growing for {{ $labels.consumergroup }} on {{ $labels.topic }}.
+      - alert: MiniBankErrorRatioHigh
+        expr: |
+          sum by (service) (rate(minibank_processed_total{outcome=~"error|dlq"}[5m]))
+          / sum by (service) (rate(minibank_processed_total[5m])) > 0.05
+        for: 2m
+        annotations:
+          summary: Over 5% of events are failing in {{ $labels.service }}.
+      - alert: MiniBankNoTransactions
+        expr: sum(rate(minibank_processed_total{service="enricher",outcome=~"processed|dlq"}[5m])) == 0
+        for: 10m
+        annotations:
+          summary: The enricher has received no new transactions for ten minutes.
+      - alert: MiniBankMetricsMissing
+        expr: up{job=~"minibank|kafka-exporter"} == 0
+        for: 1m
+        annotations:
+          summary: Prometheus cannot scrape {{ $labels.instance }}.
+      - alert: MiniBankModelDrift
+        expr: minibank_drift_detected == 1
+        annotations:
+          summary: Transaction category or amount has drifted from the training baseline.
