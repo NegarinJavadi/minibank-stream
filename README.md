@@ -2,8 +2,6 @@
 
 MiniBank Stream is a local data platform for a fictional bank. It generates synthetic transactions, streams them through Kafka, and makes the results available in PostgreSQL and Elasticsearch. A separate worker detects high-frequency card activity and scores unusual amounts.
 
-Portfolio project for **Negarin Javadi**. Codex generated the initial implementation from the MiniBank Streaming Labs capstone brief. The verification commands below give you results you can reproduce and discuss.
-
 ## Architecture
 
 ```mermaid
